@@ -42,16 +42,77 @@ def run(cmd, **kw):
     return subprocess.run(cmd, check=True, **kw)
 
 
+# ---- hooks so a GUI can follow along (all optional) ----
+HOOKS = {"phase": None, "progress": None, "preview": None, "result": None, "scan": None}
+STOP = {"now": False, "after_file": False}
+CURRENT = {"proc": None}
+PREVIEW = {"path": None}          # set by the GUI to get a live preview image
+
+
+class Stopped(Exception):
+    pass
+
+
+def emit(kind, *a, **k):
+    f = HOOKS.get(kind)
+    if f:
+        try: f(*a, **k)
+        except Exception: pass
+
+
+def check_stop():
+    if STOP["now"]: raise Stopped()
+
+
+def run_ffmpeg(cmd, duration=0.0, label="", env=None):
+    """run ffmpeg, report progress (0..1) and speed through HOOKS, stop when asked"""
+    import tempfile
+    cmd = [cmd[0], "-progress", "pipe:1", "-nostats"] + [c for c in cmd[1:] if c != "-stats"]
+    errf = tempfile.TemporaryFile()
+    pr = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, env=env, text=True, bufsize=1)
+    CURRENT["proc"] = pr
+    fps = 0.0; t0 = time.time()
+    try:
+        for line in pr.stdout:
+            if STOP["now"]:
+                pr.kill(); pr.wait(); raise Stopped()
+            k, _, v = line.strip().partition("=")
+            if k == "fps":
+                try: fps = float(v)
+                except ValueError: pass
+            elif k == "out_time_us" and duration > 0:
+                try: done = max(0.0, int(v) / 1e6)
+                except ValueError: continue
+                frac = min(done / duration, 1.0)
+                el = time.time() - t0
+                eta = el / frac - el if frac > 0.01 else None
+                emit("progress", label, frac, fps, eta)
+        pr.wait()
+    finally:
+        CURRENT["proc"] = None
+    if pr.returncode != 0:
+        errf.seek(0); tail = errf.read().decode("utf-8", "replace").strip().splitlines()[-6:]
+        raise subprocess.CalledProcessError(pr.returncode, cmd, output="\n".join(tail))
+    emit("progress", label, 1.0, fps, 0)
+
+
+def _fps(r):
+    try:
+        a, b = r.split("/"); return float(a) / float(b) if float(b) else 24.0
+    except Exception:
+        return 24.0
+
+
 def probe(path):
-    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "V:0", "-count_packets",
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "V:0",
                           "-show_entries", "stream=width,height,pix_fmt,color_transfer,color_primaries,"
-                          "color_space,color_range,nb_read_packets:format=duration,size",
+                          "color_space,color_range,r_frame_rate,codec_name:format=duration,size",
                           "-of", "json", path], capture_output=True, text=True, check=True).stdout
     j = json.loads(out); s = j["streams"][0]; f = j["format"]
     return dict(w=int(s["width"]), h=int(s["height"]), pix=s.get("pix_fmt", ""),
                 trc=s.get("color_transfer", ""), prim=s.get("color_primaries", ""),
                 space=s.get("color_space", ""), rng=s.get("color_range", ""),
-                frames=int(s.get("nb_read_packets", 0) or 0),
+                codec=s.get("codec_name", ""), fps=_fps(s.get("r_frame_rate", "24/1")),
                 dur=float(f.get("duration", 0) or 0), size=int(f.get("size", 0) or 0))
 
 
@@ -101,7 +162,24 @@ def _pw(k, scale):
             f"if(lt(X,130),{b:.4f}+(X-65)*({c-b:.4f})/65,{c:.4f})))").replace("X", "(val/257)")
 
 
-def build_filter(p, w, h):
+def build_filter(p, w, h, info=None):
+    """grain filter; if a live preview is wanted (PREVIEW['path'] set) also outputs [pv]"""
+    want_pv = bool(PREVIEW["path"]) and info is not None
+    if not p.get("grain", True):
+        sh = p["sharpen"]
+        core = f"[0:V:0]" + (f"unsharp=5:5:{sh}:5:5:0.0," if sh > 0 else "") + "format=yuv420p10le"
+        if want_pv:
+            return (f"[0:V:0]split[src][po];[src]" + core[len('[0:V:0]'):] + ",split[v][pn];" + preview_chain(info))
+        return core + "[v]"
+    fc = _build_grain(p, w, h)
+    if want_pv:
+        fc = fc.replace("[0:V:0]", "[src]", 1)
+        fc = "[0:V:0]split[src][po];" + fc
+        fc = fc[:fc.rindex("[v]")] + "[vv];[vv]split[v][pn];" + preview_chain(info)
+    return fc
+
+
+def _build_grain(p, w, h):
     s = h / 1080.0                              # analysis windows scale with resolution
     cw, ch = w // 2, h // 2
     m = p["band_mult"]
@@ -155,13 +233,84 @@ def color_args(info):
     return a
 
 
+# quality numbers differ per encoder: 'start' is the visually-equal starting point,
+# 'ladder' the steps the CQ search climbs (higher = smaller files)
+ENCODERS = {
+    "nvenc":      dict(label="AV1 - NVIDIA NVENC", codec="av1_nvenc", q="CQ", start=20.5, step=1.0,
+                       ladder=[21.5, 22.5, 23.5, 25, 27, 30], hw=True,
+                       desc="Fast (30-60 fps) on RTX 40-series and newer. The setting everything was tuned on."),
+    "svt":        dict(label="AV1 - Software (SVT-AV1)", codec="libsvtav1", q="CRF", start=24, step=2,
+                       ladder=[26, 28, 30, 33, 36, 40], hw=False,
+                       desc="Smallest files for the same quality, but slow (often 5-20 fps) and keeps the CPU at 100%."),
+    "hevc_nvenc": dict(label="HEVC - NVIDIA NVENC", codec="hevc_nvenc", q="CQ", start=20, step=1.0,
+                       ladder=[21, 22, 23, 24, 26, 28], hw=True,
+                       desc="Plays on almost everything (older TVs, Shield, Fire Stick). Files ~20-30% larger than AV1."),
+    "x265":       dict(label="HEVC - Software (x265)", codec="libx265", q="CRF", start=19, step=1.0,
+                       ladder=[20, 21, 22, 23, 25, 27], hw=False,
+                       desc="Very good grain handling and widest compatibility, but slow on the CPU."),
+}
+
+
 def enc_args(p, encoder):
+    q = str(p["cq"])
     if encoder == "nvenc":
-        return ["-c:v", "av1_nvenc", "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", str(p["cq"]), "-b:v", "0",
+        return ["-c:v", "av1_nvenc", "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", q, "-b:v", "0",
                 "-spatial-aq", "1", "-aq-strength", str(p["aq"]), "-pix_fmt", "p010le"]
-    if encoder == "svt":   # CPU stand-in, for testing without an NVIDIA card
-        return ["-c:v", "libsvtav1", "-preset", "10", "-crf", str(int(round(p["cq"] + 10))), "-pix_fmt", "yuv420p10le"]
+    if encoder == "hevc_nvenc":
+        return ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", q,
+                "-b:v", "0", "-spatial-aq", "1", "-aq-strength", str(p["aq"]), "-pix_fmt", "p010le"]
+    if encoder == "svt":
+        return ["-c:v", "libsvtav1", "-preset", str(p.get("svt_preset", 6)), "-crf", str(int(round(p["cq"]))),
+                "-svtav1-params", "tune=0:enable-tf=0", "-pix_fmt", "yuv420p10le"]
+    if encoder == "x265":
+        return ["-c:v", "libx265", "-preset", p.get("x265_preset", "slow"), "-crf", q,
+                "-x265-params", "aq-mode=3:log-level=error", "-pix_fmt", "yuv420p10le"]
     raise SystemExit("unknown encoder " + encoder)
+
+
+def available_encoders():
+    """which encoders actually work on this PC (tries a tiny encode for the hardware ones)"""
+    out = {}
+    try:
+        lst = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        return {k: "FFmpeg not found" for k in ENCODERS}
+    for k, e in ENCODERS.items():
+        if e["codec"] not in lst:
+            out[k] = "not in your FFmpeg build"; continue
+        if e["hw"]:
+            r = subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=256x256:d=0.2", "-c:v", e["codec"],
+                                "-f", "null", "-"], capture_output=True, text=True)
+            out[k] = "ok" if r.returncode == 0 else "no compatible NVIDIA GPU/driver"
+        else:
+            out[k] = "ok"
+    return out
+
+
+def preview_chain(info):
+    """ffmpeg filter text turning the [po] (original) and [pn] (encoder input) pads into one preview image [pv]:
+    full frame on top, a 100% crop of original | new underneath"""
+    hdr = info.get("trc") in ("smpte2084", "arib-std-b67")
+    tm = ("zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,"
+          "zscale=t=bt709:m=bt709:r=tv,format=yuv420p," if hdr and HAVE_ZSCALE() else "")
+    sel = "select='not(mod(n\\,36))',"
+    return (f"[po]{sel}{tm}split[po1][po2];[pn]{sel}{tm}split[pn1][pn2];"
+            f"[pn1]scale=960:-2,format=rgb24[full];"
+            f"[po2]crop=480:270,format=rgb24[co];[pn2]crop=480:270,format=rgb24[cn];[po1]nullsink;"
+            f"[co][cn]hstack[crops];[full][crops]vstack[pv]")
+
+
+_zs = {}
+def HAVE_ZSCALE():
+    if "v" not in _zs:
+        try: _zs["v"] = "zscale" in subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True).stdout
+        except Exception: _zs["v"] = False
+    return _zs["v"]
+
+
+def preview_out():
+    if not PREVIEW["path"]: return []
+    return ["-map", "[pv]", "-fps_mode", "passthrough", "-update", "1", "-f", "image2", "-y", PREVIEW["path"]]
 
 
 # --------------------------------------------------------------------------------------
@@ -217,6 +366,7 @@ def measure(orig, others, w, h, step=12):
     s = h / 1080.0
     rows = []; i = 0
     while True:
+        check_stop()
         try:
             fr = [(next(it), next(it)) for it in its]
         except StopIteration:
@@ -305,14 +455,11 @@ class Clip:
 
 def encode_clip(clip, p, out, encoder, grain=True):
     info = clip.info
-    if grain:
-        cmd = ["ffmpeg", "-v", "error", "-y", "-i", clip.path, "-filter_complex", build_filter(p, info["w"], info["h"]),
-               "-map", "[v]"]
-    else:
-        cmd = ["ffmpeg", "-v", "error", "-y", "-i", clip.path, "-map", "0:V:0"]
-    cmd += enc_args(p, encoder) + color_args(info) + ["-an", "-sn", out]
+    pp = dict(p, grain=grain and p.get("grain", True))
+    cmd = ["ffmpeg", "-v", "error", "-y", "-i", clip.path, "-filter_complex", build_filter(pp, info["w"], info["h"], info),
+           "-map", "[v]"] + enc_args(p, encoder) + color_args(info) + ["-an", "-sn", out] + preview_out()
     env = dict(os.environ, SVT_LOG="1")
-    t = time.time(); run(cmd, env=env); return time.time() - t
+    t = time.time(); run_ffmpeg(cmd, info["dur"], f"clip {clip.name}", env=env); return time.time() - t
 
 
 def score(summ, sizes):
@@ -405,11 +552,18 @@ def tune_at(clips, p, a, work, label, rows, header, state):
         print(f"\n[trial {trial}] {label} iter {it}  cq {p['cq']} fine {p['fine_blur']} coarse {p['coarse_blur']} aq {p['aq']}  "
               f"mult {p['band_mult']}  fs_b {p['fs_b']}")
         summs = []; esec = 0; esize = 0; outs = []
-        for c in clips:
+        emit("phase", "tune", title=f"Tuning - trial {trial} ({label}, round {it})",
+             detail=(f"Encoding {len(clips)} test clips at {ENCODERS.get(a.encoder, {}).get('q', 'CQ')} {p['cq']} with the current grain settings, "
+                     "then comparing their grain - strength in dark, mid and bright areas and grain size - against the originals. "
+                     "After each round the grain strength per brightness band and the fine/coarse grain mix are corrected."))
+        for ci, c in enumerate(clips, 1):
             out = os.path.join(work, f"{c.name} __t{trial}.mkv")
+            emit("phase", "tune-clip", title=f"Tuning - trial {trial}: clip {ci}/{len(clips)}", detail=None)
             esec += encode_clip(c, p, out, a.encoder); esize += os.path.getsize(out); outs.append(out)
             summs.append(summarise(measure(c.path, {"plain": c.plain, "enc": out}, c.info["w"], c.info["h"], a.step), "enc"))
         S = pooled(summs); sc = score(S, None); szp = 100 * esize / total_orig
+        emit("result", "trial", trial=trial, label=label, it=it, cq=p["cq"], score=sc, size=szp,
+             bands={b: (S[b]["ratio"], S[b]["size_o"], S[b]["size_f"]) for b in S})
         print("   " + "  ".join(f"{b}: {S[b]['ratio']*100:.0f}% err {S[b]['err']*100:.0f}% size {S[b]['size_o']:.2f}/{S[b]['size_f']:.2f}"
                                  for b in BNAMES if b in S) + f"   score {sc:.3f}   size {szp:.1f}% of orig")
         rows.append([trial, label, it, p["fine_blur"], p["coarse_blur"], p["aq"], p["cq"], *p["band_mult"], p["fs_b"],
@@ -447,12 +601,18 @@ def cmd_tune(a):
 
     # 1) baseline: NVENC with no grain added (how much grain the encoder keeps on its own)
     print("\n[baseline] encoding without added grain ...")
+    emit("phase", "baseline", title="Baseline - encoding the test clips without added grain",
+         detail="This shows how much of the original grain the encoder keeps on its own at this quality setting, "
+                "so the grain filter knows how much it has to put back.")
     for c in clips:
         if not os.path.exists(c.plain):
             encode_clip(c, base, c.plain, a.encoder, grain=False)
 
     # --- survey the originals: how strong and how big is this title's grain? ---
     print("\n[survey] measuring the original grain ...")
+    emit("phase", "survey", title="Measuring the original grain",
+         detail="Comparing consecutive frames in still areas to measure the film grain: how strong it is in dark, "
+                "mid-tone and bright areas, how it changes from scene to scene, and how big the grain particles are.")
     surv = []; osheet = []
     for c in clips:
         rws = measure(c.path, {}, c.info["w"], c.info["h"], a.step)
@@ -502,7 +662,11 @@ def cmd_tune(a):
         cqrows = []; chosen = None; fails = 0
         ladder = [best[0]["cq"]] + [x for x in a.cq_ladder if x > best[0]["cq"]]
         prev = best; p = dict(best[0])
+        emit("phase", "cqsearch", title="Finding the best quality setting",
+             detail="Stepping the quality setting up (smaller files). At each step the grain is re-tuned, then the fine detail "
+                    "of the encode is compared with the original. It keeps going while the detail lost stays hidden under the grain.")
         for cq in ladder:
+            emit("phase", "cqstep", title=f"Finding the best quality setting - trying {ENCODERS.get(a.encoder, {}).get('q', 'CQ')} {cq}", detail=None)
             if cq == best[0]["cq"]:
                 r = best
             else:
@@ -517,6 +681,7 @@ def cmd_tune(a):
                            round(kept * 100, 1), round(med, 2), round(p90, 2), round(vis * 100, 1), "yes" if ok else "no"])
             write_sheet(os.path.join(work, "grainlab_cq_search"), cqrows, cqh)
             print(f"   CQ {cq}: size {r[3]:.1f}%  detail kept {kept*100:.1f}%  loss/grain p90 {p90:.2f}  visible {vis*100:.1f}%  -> {'PASS' if ok else 'fail'}")
+            emit("result", "cq", cq=cq, size=r[3], kept=kept, p90=p90, visible=vis, ok=ok)
             [os.remove(x) for x in r[4] if os.path.exists(x)]
             if ok:
                 chosen = r; prev = r; fails = 0
@@ -590,7 +755,8 @@ def cut_clips(videos, clipdir, n_eps, per_ep, secs=30):
     if len(videos) == 1:
         picks = [(videos[0], [0.05 + 0.85 * (k + 0.5) / per_ep for k in range(per_ep)])]
     else:
-        idx = sorted({int((k + 0.5) * len(videos) / n_eps) for k in range(min(n_eps, len(videos)))})
+        n = min(n_eps, len(videos))
+        idx = sorted({int((k + 0.5) * len(videos) / n) for k in range(n)})
         picks = [(videos[i], [0.0, 0.45]) for i in idx]
     made = []
     for v, fracs in picks:
@@ -638,7 +804,7 @@ def audio_hash(path):
     return r.stdout if r.returncode == 0 else None
 
 
-def encode_checked(src, p, encoder, english_subs=False):
+def encode_checked(src, p, encoder, english_subs=False, label=""):
     """encode one file into <folder>/reencode/<name> with safety checks. returns (status, info dict)"""
     info = probe(src)
     outdir = os.path.join(os.path.dirname(src), "reencode"); os.makedirs(outdir, exist_ok=True)
@@ -646,12 +812,17 @@ def encode_checked(src, p, encoder, english_subs=False):
     if os.path.exists(tmp): os.remove(tmp)
     subs = ["-map", "0:s:m:language:eng?"] if english_subs else ["-map", "0:s?"]
     cmd = ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-stats", "-y", "-i", src,
-           "-filter_complex", build_filter(p, info["w"], info["h"]), "-map", "[v]", "-map", "0:a?", *subs, "-map", "0:t?"] + \
+           "-filter_complex", build_filter(p, info["w"], info["h"], info), "-map", "[v]", "-map", "0:a?", *subs, "-map", "0:t?"] + \
           enc_args(p, encoder) + color_args(info) + \
-          ["-c:a", "copy", "-c:s", "copy", "-c:t", "copy", "-map_metadata", "0", "-map_chapters", "0", "-f", "matroska", tmp]
+          ["-c:a", "copy", "-c:s", "copy", "-c:t", "copy", "-map_metadata", "0", "-map_chapters", "0", "-f", "matroska", tmp] + \
+          preview_out()
     t0 = time.time()
     try:
-        print("    [1/5] encoding"); run(cmd)
+        emit("phase", "encode", title=f"Encoding {label}", detail=("Adding the tuned grain and encoding. " if p.get("grain", True) else
+             "Encoding (grain matching off). ") + "Audio, subtitles, chapters and attachments are copied untouched.")
+        print("    [1/5] encoding"); run_ffmpeg(cmd, info["dur"], label, env=dict(os.environ, SVT_LOG="1"))
+        emit("phase", "checks", title=f"Checking {label}", detail="Decoding the whole new file to check for errors, then comparing "
+             "running time, audio/subtitle/chapter tracks, and a checksum of the audio against the original.")
         print("    [2/5] decode check")
         d = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", tmp, "-map", "0:v", "-f", "null", "-"],
                            capture_output=True, text=True)
@@ -668,7 +839,7 @@ def encode_checked(src, p, encoder, english_subs=False):
     except (RuntimeError, subprocess.CalledProcessError) as e:
         if os.path.exists(tmp): os.remove(tmp)
         return "FAILED", dict(reason=str(e), secs=time.time() - t0)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, Stopped):
         if os.path.exists(tmp): os.remove(tmp)
         raise
     os.replace(tmp, final)
@@ -676,73 +847,136 @@ def encode_checked(src, p, encoder, english_subs=False):
     return "OK", dict(orig_gb=o / 1e9, new_gb=n / 1e9, pct=100 * n / o, secs=time.time() - t0)
 
 
+def scan_source(src, min_bpp=0.08):
+    """list every video with what would happen to it"""
+    items = []
+    for v in find_videos(src):
+        try:
+            i = probe(v)
+        except Exception:
+            items.append(dict(path=v, worth=False, reason="unreadable", size=0, dur=0, w=0, h=0, hdr=False, done=False)); continue
+        bpp = bits_per_pixel(i)
+        done = os.path.exists(os.path.join(os.path.dirname(v), "reencode", os.path.basename(v)))
+        if i["codec"] == "av1": worth, reason = False, "already AV1"
+        elif bpp < min_bpp: worth, reason = False, f"already compressed ({i['size']*8/max(i['dur'],1)/1e6:.1f} Mbps)"
+        else: worth, reason = True, ""
+        items.append(dict(path=v, worth=worth, reason=reason, size=i["size"], dur=i["dur"], w=i["w"], h=i["h"],
+                          hdr=i["trc"] in ("smpte2084", "arib-std-b67"), done=done, info=i))
+    return items
+
+
+def quality_settings(encoder, pos, big=False):
+    """slider 0..100 -> starting quality number and how strict the CQ search is.
+    0 = closest to the original, 50 = visually equal, 100 = smallest files"""
+    E = ENCODERS[encoder]; t = (pos - 50) / 50.0
+    start = E["start"] + (1.5 * E["step"] if big else 0)
+    if t < 0:
+        start = start + t * 1.5 * E["step"]
+        p90, vis, sc = 0.45 + t * 0.2, 0.01, 0.15 + t * 0.05
+    else:
+        p90, vis, sc = 0.45 + t * 0.45, 0.01 + t * 0.04, 0.15 + t * 0.10
+    start = round(start * 2) / 2 if E["q"] == "CQ" else round(start)
+    ladder = [start + k * E["step"] for k in (1, 2, 3, 5, 7, 10)]
+    return dict(start=start, ladder=ladder, max_p90=round(p90, 3), max_visible=round(vis, 3), max_score=round(sc, 3))
+
+
 def cmd_auto(a):
+    STOP["now"] = STOP["after_file"] = False
     src = os.path.abspath(a.source)
     home = os.path.dirname(src) if os.path.isfile(src) else src
     name = os.path.splitext(os.path.basename(src))[0] if os.path.isfile(src) else os.path.basename(src.rstrip("\\/"))
     lab = os.path.join(home, "grainlab" if os.path.isdir(src) else f"grainlab {name}")
     os.makedirs(lab, exist_ok=True)
-    profile = os.path.join(lab, "profile.json")
-    videos = find_videos(src)
-    if not videos: raise SystemExit("no video files found")
-    print(f"{name}: {len(videos)} video file(s)")
+    enc = a.encoder; E = ENCODERS[enc]
+    pos = getattr(a, "quality", 50); fixed = getattr(a, "fixed_q", None) or None
+    grain_on = not getattr(a, "no_grain", False)
+    mode = ("nograin-" if not grain_on else "") + (f"fixed{fixed}" if fixed else f"q{int(pos)}")
+    profile = os.path.join(lab, f"profile_{enc}_{mode}.json")
+    emit("phase", "scan", title=f"Looking at {name}", detail="Checking every file: resolution, HDR, bitrate, and whether "
+         "re-encoding it is worth it (files that are already AV1 or already small are skipped).")
+    items = scan_source(src, a.min_bpp)
+    if not items: raise SystemExit("no video files found")
+    for it in items:
+        if not it["worth"]: print(f"  skip {os.path.basename(it['path'])}: {it['reason']}")
+    todo = [it["path"] for it in items if it["worth"]]
+    print(f"{name}: {len(items)} video file(s), {len(todo)} to encode")
+    if not todo: print("Nothing worth re-encoding."); emit("phase", "done", title="Nothing to do", detail="Every file was skipped."); return
+    big = max(it["h"] for it in items if it["worth"]) > 1600
+    qs = quality_settings(enc, pos, big)
+    start_q = float(fixed) if fixed else qs["start"]
 
-    # 1) are these worth re-encoding?
-    todo, skipped = [], []
-    for v in videos:
-        i = probe(v); c = vcodec(v); bpp = bits_per_pixel(i)
-        if c == "av1": skipped.append((v, "already AV1"))
-        elif bpp < a.min_bpp: skipped.append((v, f"already compressed ({i['size']*8/max(i['dur'],1)/1e6:.1f} Mbps) - re-encoding would gain little"))
-        else: todo.append(v)
-    for v, why in skipped: print(f"  skip {os.path.basename(v)}: {why}")
-    if not todo: print("Nothing worth re-encoding."); return
-
-    # 2) profile: tune once per show
-    if os.path.exists(profile) and not a.retune:
-        p = dict(DEFAULTS); p.update(json.load(open(profile)))
-        print(f"\nUsing saved profile {profile}  (CQ {p['cq']}) - use --retune to tune again")
-    else:
-        h = probe(todo[0])["h"]; big = h > 1600
-        clipdir = os.path.join(lab, "clips")
-        print("\n== Sampling clips ==")
-        cut_clips(todo, clipdir, a.sample_eps if not big else min(a.sample_eps, 3), 4 if big else 6)
-        ta = argparse.Namespace(folder=clipdir, grid=a.grid, iters=a.iters or (8 if big else 5), tol=0.02,
-                                cq=a.cq or (22.0 if big else 20.5), aq=8, sharpen=a.sharpen, step=0,
-                                fine_blur=None, coarse_blur=None, encoder=a.encoder, start=None, all_mkv=False,
-                                keep=False, auto_cq=not a.no_auto_cq, cq_ladder=[21.5, 22.5, 23.5, 25, 27, 30],
-                                max_p90=a.max_p90, max_visible=0.01, max_score=0.15)
-        print("\n== Tuning (this is the long part) ==")
-        p = cmd_tune(ta)
-        json.dump(p, open(profile, "w"), indent=1)
-        print(f"\nProfile saved: {profile}")
-    if a.tune_only: return
-
-    # 3) encode everything
-    print(f"\n== Encoding {len(todo)} file(s) into 'reencode' folders (originals are never touched) ==")
-    logrows, header = [], ["file", "status", "original GB", "new GB", "% of original", "minutes", "note"]
-    logp = os.path.join(lab, "encode_log"); totals = [0.0, 0.0, 0]
-    for n, v in enumerate(todo, 1):
-        final = os.path.join(os.path.dirname(v), "reencode", os.path.basename(v))
-        print(f"\n[{n}/{len(todo)}] {os.path.relpath(v, home)}")
-        if os.path.exists(final): print("    already done - skipped"); continue
-        act = countdown(5)
-        if act == "skip": continue
-        if act == "quit": print("Stopped. Run the same command again to carry on."); break
-        try:
-            st, r = encode_checked(v, p, a.encoder, a.english_subs)
-        except KeyboardInterrupt:
-            print("\nStopped (Ctrl+C). The unfinished file was removed; run again to carry on."); break
-        if st == "OK":
-            note = "small saving" if r["pct"] > 75 else ""
-            print(f"    OK  {r['orig_gb']:.2f} GB -> {r['new_gb']:.2f} GB ({r['pct']:.0f}%)")
-            logrows.append([os.path.relpath(v, home), st, round(r["orig_gb"], 3), round(r["new_gb"], 3), round(r["pct"], 1), round(r["secs"] / 60, 1), note])
-            totals[0] += r["orig_gb"]; totals[1] += r["new_gb"]; totals[2] += 1
+    try:
+        # ---- profile: tune once per show / encoder / quality choice ----
+        if not grain_on:
+            p = dict(DEFAULTS, grain=False, cq=start_q, sharpen=a.sharpen)
+            print(f"\nGrain matching off - plain encode at {E['q']} {start_q}")
+        elif os.path.exists(profile) and not a.retune:
+            p = dict(DEFAULTS); p.update(json.load(open(profile)))
+            print(f"\nUsing saved profile {profile}  ({E['q']} {p['cq']})")
+            emit("phase", "profile", title="Using the saved tuning for this show",
+                 detail=f"{E['q']} {p['cq']} - tick 'tune again' to redo it.")
         else:
-            print(f"    FAILED: {r['reason']} - original untouched")
-            logrows.append([os.path.relpath(v, home), st, "", "", "", round(r["secs"] / 60, 1), r["reason"]])
-        write_sheet(logp, logrows, header)
-    if totals[2]:
-        print(f"\nDone: {totals[2]} encoded, {totals[0]:.2f} GB -> {totals[1]:.2f} GB ({100*totals[1]/totals[0]:.0f}%). Log: {logp}.xlsx")
+            clipdir = os.path.join(lab, "clips")
+            emit("phase", "sample", title="Cutting test clips",
+                 detail="Taking 30-second clips from across the show (a recap and a mid-episode scene from several episodes) "
+                        "to tune on. These are straight copies - nothing is re-encoded yet.")
+            print("\n== Sampling clips ==")
+            cut_clips(todo, clipdir, a.sample_eps if not big else min(a.sample_eps, 3), 4 if big else 6)
+            ta = argparse.Namespace(folder=clipdir, grid=a.grid, iters=a.iters or (8 if big else 5), tol=0.02,
+                                    cq=start_q, aq=getattr(a, "aq", 8), sharpen=a.sharpen, step=0,
+                                    fine_blur=None, coarse_blur=None, encoder=enc, start=None, all_mkv=False,
+                                    keep=False, auto_cq=not (a.no_auto_cq or fixed), cq_ladder=qs["ladder"],
+                                    max_p90=qs["max_p90"], max_visible=qs["max_visible"], max_score=qs["max_score"])
+            print("\n== Tuning (this is the long part) ==")
+            p = cmd_tune(ta)
+            if enc == "svt": p["svt_preset"] = getattr(a, "svt_preset", 6)
+            json.dump(p, open(profile, "w"), indent=1)
+            print(f"\nProfile saved: {profile}")
+        if enc == "svt": p["svt_preset"] = getattr(a, "svt_preset", 6)
+        gs = getattr(a, "grain_strength", 1.0) or 1.0
+        if gs != 1.0: p = dict(p, band_mult=[m * gs for m in p["band_mult"]])
+        emit("result", "profile", q=p["cq"], qname=E["q"], encoder=E["label"])
+        if a.tune_only:
+            emit("phase", "done", title="Tuning finished", detail=f"Saved to {profile}"); return
+
+        # ---- encode everything ----
+        print(f"\n== Encoding {len(todo)} file(s) into 'reencode' folders (originals are never touched) ==")
+        logrows, header = [], ["file", "status", "original GB", "new GB", "% of original", "minutes", "note"]
+        logp = os.path.join(lab, "encode_log"); totals = [0.0, 0.0, 0]
+        for n, v in enumerate(todo, 1):
+            if STOP["after_file"] or STOP["now"]: print("Stopped as asked."); break
+            final = os.path.join(os.path.dirname(v), "reencode", os.path.basename(v))
+            rel = os.path.relpath(v, home)
+            print(f"\n[{n}/{len(todo)}] {rel}")
+            emit("result", "file-start", n=n, total=len(todo), file=rel)
+            if os.path.exists(final):
+                print("    already done - skipped"); emit("result", "file", file=rel, status="already done"); continue
+            if getattr(a, "countdown", True):
+                act = countdown(5)
+                if act == "skip": continue
+                if act == "quit": print("Stopped. Run the same command again to carry on."); break
+            st, r = encode_checked(v, p, enc, a.english_subs, label=f"{n}/{len(todo)}: {os.path.basename(v)}")
+            if st == "OK":
+                note = "small saving" if r["pct"] > 75 else ""
+                print(f"    OK  {r['orig_gb']:.2f} GB -> {r['new_gb']:.2f} GB ({r['pct']:.0f}%)")
+                logrows.append([rel, st, round(r["orig_gb"], 3), round(r["new_gb"], 3), round(r["pct"], 1), round(r["secs"] / 60, 1), note])
+                totals[0] += r["orig_gb"]; totals[1] += r["new_gb"]; totals[2] += 1
+                emit("result", "file", file=rel, status="OK", orig=r["orig_gb"], new=r["new_gb"], pct=r["pct"], mins=r["secs"] / 60)
+            else:
+                print(f"    FAILED: {r['reason']} - original untouched")
+                logrows.append([rel, st, "", "", "", round(r["secs"] / 60, 1), r["reason"]])
+                emit("result", "file", file=rel, status="FAILED: " + r["reason"])
+            write_sheet(logp, logrows, header)
+        if totals[2]:
+            msg = f"{totals[2]} encoded, {totals[0]:.2f} GB -> {totals[1]:.2f} GB ({100*totals[1]/totals[0]:.0f}%)"
+            print(f"\nDone: {msg}. Log: {logp}.xlsx")
+            emit("phase", "done", title="Finished", detail=msg)
+        else:
+            emit("phase", "done", title="Finished", detail="No new files were encoded.")
+    except (Stopped, KeyboardInterrupt):
+        print("\nStopped. Unfinished files were removed; start again to carry on where it left off.")
+        emit("phase", "stopped", title="Stopped", detail="Unfinished files were removed. Start again to carry on where it left off.")
+        return
     if a.shutdown and os.name == "nt":
         print("Shutting down in 2 minutes (cancel with: shutdown /a)")
         subprocess.run(["shutdown", "/s", "/t", "120"])
@@ -799,12 +1033,17 @@ def main(argv=None):
     u.add_argument("--retune", action="store_true", help="tune again even if a profile exists")
     u.add_argument("--tune-only", action="store_true"); u.add_argument("--no-auto-cq", action="store_true")
     u.add_argument("--grid", choices=["quick", "blur", "full"], default="quick")
-    u.add_argument("--iters", type=int, default=0); u.add_argument("--cq", type=float, default=0)
+    u.add_argument("--iters", type=int, default=0)
     u.add_argument("--sharpen", type=float, default=0.2); u.add_argument("--max-p90", type=float, default=0.45)
     u.add_argument("--sample-eps", type=int, default=4); u.add_argument("--min-bpp", type=float, default=0.08)
     u.add_argument("--english-subs", action="store_true", help="keep only English subtitle tracks")
     u.add_argument("--shutdown", action="store_true", help="shut the PC down when finished")
-    u.add_argument("--encoder", default="nvenc")
+    u.add_argument("--encoder", default="nvenc", choices=list(ENCODERS))
+    u.add_argument("--quality", type=int, default=50, help="0 = closest to original, 50 = visually equal, 100 = smallest")
+    u.add_argument("--fixed-q", type=float, help="use this quality number instead of searching")
+    u.add_argument("--no-grain", action="store_true", help="plain encode without grain matching")
+    u.add_argument("--grain-strength", type=float, default=1.0); u.add_argument("--svt-preset", type=int, default=6)
+    u.add_argument("--aq", type=int, default=8); u.add_argument("--no-countdown", dest="countdown", action="store_false")
     f = sp.add_parser("filter"); f.add_argument("--params"); f.add_argument("--width", type=int, default=1920)
     f.add_argument("--height", type=int, default=1080)
     a = ap.parse_args(argv)
